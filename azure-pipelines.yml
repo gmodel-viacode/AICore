@@ -1,0 +1,108 @@
+# Disable Azure Repos triggers since the pipeline will rely on GitHub events.
+trigger: none  
+pr: none
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+parameters:
+- name: tag
+  displayName: 'Release tag (use "latest" for default environment)'
+  type: string
+  default: dev-latest
+
+- name: appVersion
+  displayName: 'Application version'
+  type: string
+  default: '1.0.1'
+
+- name: branch
+  displayName: 'Branch to use'
+  type: string
+  default: dev
+
+variables:
+  containerRegistryConnection: 'VIAcode DockerHub'
+
+resources:
+  repositories:
+  - repository: AICore
+    type: github
+    name: gmodel-viacode/AICore
+    endpoint: VIAcode GitHub
+    ref: ${{ parameters.branch }}
+
+  webhooks:
+  - webhook: VIAcode-GitHub-Webhook
+    connection: 'VIAcode GitHub Webhook'
+    filters:
+    - path: repository.name
+      value: AICore
+    - path: ref
+      value: refs/heads/dev
+
+steps:
+- checkout: self
+  displayName: 'Checkout AICoreDeploy repository'
+
+- checkout: AICore
+  displayName: 'Checkout AICore repository'
+
+- task: PowerShell@2
+  displayName: 'Set buildVersion variable'
+  inputs:
+    targetType: 'inline'
+    script: |
+      $buildVersion = "${{ parameters.appVersion }}-dev.$(Build.BuildId)"
+      Write-Host "##vso[task.setvariable variable=buildVersion;]$buildVersion"
+    pwsh: true
+
+- task: Docker@2
+  displayName: 'Build and push AI Core image'
+  inputs:
+    containerRegistry: $(containerRegistryConnection)
+    repository: 'viacode/ai-core'
+    command: buildAndPush
+    Dockerfile: AICore/AiCoreApi/Dockerfile
+    buildContext: AICore
+    tags: |
+      $(buildVersion)
+      ${{ parameters.tag }}
+      
+
+- task: Docker@2
+  displayName: 'Build and push File Ingestion image'
+  inputs:
+    containerRegistry: $(containerRegistryConnection)
+    repository: 'viacode/ai-core-file-ingestion'
+    command: buildAndPush
+    Dockerfile: AICore/Ingestion/FileIngestion/Dockerfile
+    buildContext: AICore/Ingestion/FileIngestion
+    tags: |
+      $(buildVersion)
+      ${{ parameters.tag }}
+
+- task: Docker@2
+  displayName: 'Login to Docker Hub (for Helm push)'
+  inputs:
+    command: 'login'
+    containerRegistry: $(containerRegistryConnection)
+
+- task: PowerShell@2
+  displayName: 'Package and push Helm chart'
+  inputs:
+    targetType: 'inline'
+    script: |
+      $appVersion = "${{ parameters.appVersion }}"
+      $buildVersion = "$(buildVersion)"
+      $tag = "${{ parameters.tag }}"
+
+      $valuesFile = "AICore/helm/values.yaml"
+      (Get-Content $valuesFile) -replace 'tag: .*', "tag: `"$buildVersion`"" | Set-Content $valuesFile
+
+      helm package "AICore/helm/" --app-version $appVersion --version $buildVersion
+      $chartFile="aicore-$(buildVersion).tgz"
+      helm push $chartFile oci://registry-1.docker.io/viacode
+
+    pwsh: true
+    workingDirectory: $(Build.SourcesDirectory)
